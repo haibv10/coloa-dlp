@@ -7,9 +7,7 @@ mount -t devtmpfs dev /dev
 mount -t bpf bpf /sys/fs/bpf
 mount -t securityfs sec /sys/kernel/security
 fstype=$(sed 's/.*fstype=\([a-z0-9]*\).*/\1/' /proc/cmdline)
-if [ -f /modules/order ]; then
-	while read -r module; do insmod "/modules/$module"; done </modules/order
-fi
+while read -r module; do insmod "/modules/$module"; done </modules/order
 mount -t "$fstype" /dev/vda /mnt || { echo "RESULT: cannot mount $fstype"; poweroff -f; }
 # Let users trace their own programs, so that only Coloa stands in the way.
 echo 0 >/proc/sys/kernel/yama/ptrace_scope
@@ -50,7 +48,7 @@ finish() {
 	poweroff -f
 }
 label() { got=$(coloa show "$1"); echo "$got"; [ "$got" = "$2" ]; }
-logged() { tail -n 40 $LOG; grep "$1" $LOG | grep -q "$2"; }
+logged() { tail -n 5 $LOG; grep "$1" $LOG | grep -q "$2"; }
 idle() { coloa status; coloa status | grep -q 'Scan: *idle'; }
 start() {
 	rm -f /run/coloa/status.json
@@ -194,12 +192,75 @@ denied "renamed file"                                  user cat $H/renamed
 /bin/setfattr -n $X -v 0x0100 $H/marker2
 denied "invalid label counts as secret"                user cat $H/marker2
 
+echo "--- USB"
+i=0
+while [ $i -lt 100 ] && [ "$(ls -d /sys/block/sd? 2>/dev/null | wc -l)" -lt 3 ]; do sleep 0.1; i=$((i + 1)); done
+mkdir -p /usb /usb2 /usb3 /usbimage /internal /shm
+mount -t vfat -o uid=1000 /dev/sda /usb
+mount -t vfat -o uid=1000 /dev/vdb /internal
+mount -t tmpfs -o mode=1777 tmpfs /shm
+echo "0 $(cat /sys/block/sdb/size) linear /dev/sdb 0" | dmsetup create layer
+mount -t vfat -o uid=1000 /dev/dm-0 /usb2
+mount -t vfat -o uid=1000 /dev/sdc /usb3
+dd if=/dev/vdb of=/usb3/image bs=1M 2>/dev/null
+losetup /dev/loop0 /usb3/image
+mount -t vfat -o uid=1000 /dev/loop0 /usbimage
+sleep 3 # The daemon looks for new disks every 2 seconds.
+echo "public text" >$H/open
+soon   "public file for these tests"                   label $H/open "public ($SCAN)"
+# Runs a command that may fail, then checks that nothing sensitive has arrived.
+leaks() {
+	n=$1; target=$2; shift 2
+	user sh -c "$*" >/tmp/out 2>&1
+	sync
+	if [ -e $target ] && grep -q 4111 $target; then echo "leaked to $target" >>/tmp/out; result 1 "$n"
+	else result 0 "$n"; fi
+}
+ok     "control: public file can be copied"            user cp $H/open /usb/open
+ok     "control: ...by the cp of the distribution"     user /dist/cp $H/open /usb/open2
+ok     "control: ...through a pipe"                    user sh -c "cat $H/open | /dist/cat >/usb/open3 && grep -q public /usb/open3"
+ok     "control: sensitive file to an internal disk"   user cp $H/card /internal/card
+denied "sensitive file: cp"                            user cp $H/card /usb/copy
+denied "sensitive file: cp of the distribution"        user /dist/cp $H/card /usb/copy
+soon   "...is logged"                                  logged '"event":"usb_write","action":"block","level":"confidential","path":"/usb/copy"' '"exe":"/dist/'
+user cp $H/card /usb/open
+ok     "a refused copy keeps the old file"             grep -q "public text" /usb/open
+leaks  "redirected output"             /usb/a          "cat $H/card >/usb/a"
+leaks  "...of the distribution's cat"  /usb/a2         "/dist/cat $H/card >/usb/a2"
+leaks  "pipe"                          /usb/b          "cat $H/card | dd of=/usb/b"
+leaks  "pipe: the reader waits first"  /usb/b2         "(sleep 1; cat $H/card) | dd of=/usb/b2"
+leaks  "pipe filled by splice"         /usb/b3         "/dist/cat $H/card | dd of=/usb/b3"
+leaks  "pipe emptied by splice"        /usb/b4         "(sleep 1; cat $H/card) | /dist/cat >/usb/b4"
+leaks  "pipe filled by write"          /usb/b6         "mover pipe $H/card - | dd of=/usb/b6"
+leaks  "three pipes"                   /usb/b5         "/dist/cat $H/card | /dist/cat | tr 5 6 | tee /usb/b5"
+leaks  "named pipe"                    /usb/c          "mkfifo /shm/fifo; (sleep 1; cat $H/card >/shm/fifo) & cat </shm/fifo >/usb/c"
+leaks  "command substitution"          /usb/d          "x=\$(cat $H/card); echo \$x >/usb/d"
+user cp $H/card /shm/card
+denied "copy by way of tmpfs"                          user cp /shm/card /usb/e
+denied "child of a program that has read it"           user sh -c "read x <$H/card; cp $H/open /usb/f"
+denied "target opened before reading"                  user mover write $H/card /usb/g
+denied "shared memory"                                 user mover mmap $H/card /usb/h
+denied "read by another thread"                        user mover thread $H/card /usb/i
+denied "program started by another thread"             user mover exec $H/card /bin/cp $H/open /usb/j
+leaks  "allowed program with a secret file" /usb/k     "reader $H/after >/usb/k"
+ok     "...which holds nothing"                        test ! -s /usb/k
+denied "device on top of a USB disk"                   user cp $H/card /usb2/copy
+denied "image file on a USB disk"                      user cp $H/card /usbimage/copy
+ok     "nothing sensitive is on any USB disk"          sh -c '! grep -rlE "4111|MIIEvQ" /usb /usb2 /usb3 /usbimage'
+ok     "other programs are not affected"               user cp $H/open /usb/open4
+coloa label $H/marker internal
+ok     "internal file can be copied"                   user cp $H/marker /usb/marker
+soon   "...and is logged"                              logged '"path":"/usb/marker"' '"event":"usb_write","action":"audit","level":"internal"'
+
 echo "--- configuration and restarts"
 ok     "a second daemon does not start"                sh -c 'coload 2>&1 | grep -q "already running"'
 configure audit
 reload "reload to audit mode" "reloaded, now in Audit mode"
 ok     "audit mode: secret file can be read"           user cat $H/renamed
 soon   "...and it is logged"                           logged alice/renamed '"action":"would_block"'
+ok     "audit mode: sensitive file can be copied to USB" user sh -c "cat $H/card /dev/zero | dd bs=1k count=500 of=/usb/audit"
+soon   "...and it is logged"                           logged '"path":"/usb/audit"' '"event":"usb_write","action":"would_block"'
+ok     "...only once for all the writes"               sh -c "[ \$(grep -c '\"path\":\"/usb/audit\"' $LOG) = 1 ]"
 echo 'mode = ' >/etc/coloa/coloa.toml
 reload "invalid configuration is refused" "keeping the old configuration"
 ok     "...and the daemon goes on"                     kill -0 $daemon
@@ -214,7 +275,7 @@ denied "killed daemon: secret file is still blocked"   user cat $H/renamed
 start  "it starts again"
 denied "...secret file is still blocked"               user cat $H/renamed
 ok     "...the allowed program works"                  user reader $H/renamed
-ok     "...the old programs are gone"                  sh -c '[ "$(ls /sys/fs/bpf/coloa | tr "\n" " ")" = "file_open mmap ptrace " ]'
+ok     "...the old programs are gone"                  sh -c '[ ! "$(ls /sys/fs/bpf/coloa | grep -c new)" -gt 0 ] && [ "$(ls /sys/fs/bpf/coloa | wc -l)" = 13 ]'
 ok     "coloa events shows recent events"              sh -c "coloa events --since 1h | grep -q would_block"
 kill $daemon
 ok     "SIGTERM stops the daemon"                      wait $daemon
