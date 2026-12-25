@@ -4,13 +4,16 @@
  * The label of a file is read straight from its xattr when a program opens it.
  *
  * A process that reads a labelled file is marked with the level of the file,
- * and may not write to USB disks if the policy says so. The mark is never
- * removed. It spreads to child processes, and through pipes and files on tmpfs
+ * and may not write to USB disks or send to the network if the policy says so.
+ * The mark is never removed. It spreads to child processes, and through pipes and files on tmpfs
  * to whoever reads from them.
  *
  * Label layout: crates/coloa-common/src/label.rs. Maps and events are shared
  * with crates/coload/src/enforce.rs. */
 #include <linux/bpf.h>
+#include <linux/in.h>
+#include <linux/in6.h>
+#include <bpf/bpf_core_read.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 #include <stdbool.h>
@@ -32,6 +35,21 @@
 #define MAP_SHARED 0x1 /* Also set in MAP_SHARED_VALIDATE. */
 #define CLONE_THREAD 0x10000
 #define TMPFS_MAGIC 0x01021994
+#define FUSE_MAGIC 0x65735546
+#define NFS_MAGIC 0x6969
+#define SMB1_MAGIC 0xff534d42
+#define SMB2_MAGIC 0xfe534d42
+#define CEPH_MAGIC 0x00c36400
+#define AFS_MAGIC 0x5346414f
+#define P9_MAGIC 0x01021997
+#define AF_UNSPEC 0
+#define AF_UNIX 1
+#define AF_INET 2
+#define AF_INET6 10
+#define AF_NETLINK 16
+#define AF_ALG 38
+#define SOCK_STREAM 1
+#define IPPROTO_MPTCP_ 262 /* Not in every <linux/in.h>. */
 #define MNT_NOSUID 0x1
 #define PTRACE_MODE_ATTACH 0x2
 #define PATH_MAX 4096
@@ -57,6 +75,26 @@ struct block_device {
 struct super_block {
 	unsigned long s_magic;
 	struct block_device *s_bdev;
+	const char *s_subtype;
+};
+struct sock_common {
+	__be32 skc_daddr;
+	__be16 skc_dport;
+	unsigned short skc_family;
+	struct in6_addr skc_v6_daddr;
+};
+struct sock {
+	struct sock_common __sk_common;
+	__u8 sk_kern_sock : 1;
+	__u16 sk_type;
+	__u16 sk_protocol;
+};
+struct socket {
+	struct sock *sk;
+};
+struct msghdr {
+	void *msg_name;
+	int msg_namelen;
 };
 struct inode {
 	__u16 i_mode;
@@ -117,6 +155,7 @@ struct policy {
 	__u8 enforce;
 	__u8 actions[LEVELS];
 	__u8 usb[LEVELS];
+	__u8 network[LEVELS];
 };
 
 struct {
@@ -193,7 +232,42 @@ struct {
 	__type(value, __u8);
 } internal_disks SEC(".maps");
 
-enum event_kind { EVENT_OPEN, EVENT_PTRACE, EVENT_LOAD_CODE, EVENT_USB_WRITE };
+enum event_kind { EVENT_OPEN, EVENT_PTRACE, EVENT_LOAD_CODE, EVENT_USB_WRITE,
+		  EVENT_NETWORK_WRITE, EVENT_NETWORK };
+
+/* IPv4 addresses are stored as IPv6 ones: ::ffff:192.0.2.1. */
+struct destination {
+	__u8 address[16];
+	__be16 port;
+	__u16 family; /* Of the socket. */
+};
+
+/* Networks that may receive anything. */
+struct network {
+	__u32 prefix;
+	__u8 address[16];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(max_entries, 1024);
+	__type(key, struct network);
+	__type(value, __u8);
+} allowed_networks SEC(".maps");
+
+/* What was last reported about a socket, to report each destination once. */
+struct report {
+	struct destination to;
+	__u8 level;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_SK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct report);
+} reports SEC(".maps");
 
 struct event {
 	__u32 pid;
@@ -203,6 +277,7 @@ struct event {
 	__u8 level;
 	__u8 action;
 	__u8 pad;
+	struct destination to; /* Only for EVENT_NETWORK. */
 	char path[PATH_MAX];
 	char exe[PATH_MAX];
 };
@@ -245,27 +320,33 @@ static __always_inline struct event *new_event(__u8 kind, __u8 level, __u8 actio
 	event->level = level;
 	event->action = action;
 	event->pad = 0;
+	__builtin_memset(&event->to, 0, sizeof(event->to));
 	event->path[0] = 0;
 	event->exe[0] = 0;
 	return event;
+}
+
+static __always_inline void add_program(struct event *event)
+{
+	struct file *exe = bpf_get_task_exe_file(bpf_get_current_task_btf());
+
+	if (!exe)
+		return;
+	if (bpf_path_d_path(&exe->f_path, event->exe, sizeof(event->exe)) < 0)
+		event->exe[0] = 0;
+	bpf_put_file(exe);
 }
 
 static __always_inline void send_file_event(__u8 kind, __u8 level, __u8 action,
 					    const struct path *path)
 {
 	struct event *event = new_event(kind, level, action);
-	struct file *exe;
 
 	if (!event)
 		return;
 	if (bpf_path_d_path(path, event->path, sizeof(event->path)) < 0)
 		event->path[0] = 0;
-	exe = bpf_get_task_exe_file(bpf_get_current_task_btf());
-	if (exe) {
-		if (bpf_path_d_path(&exe->f_path, event->exe, sizeof(event->exe)) < 0)
-			event->exe[0] = 0;
-		bpf_put_file(exe);
-	}
+	add_program(event);
 	bpf_ringbuf_submit(event, 0);
 }
 
@@ -382,13 +463,39 @@ static __always_inline bool is_on_usb(struct inode *inode)
 	return !bpf_map_lookup_elem(&internal_disks, &disk);
 }
 
-/* Applies the USB policy to a regular file that is about to be written. */
-static __always_inline int check_usb_write(struct file *file)
+/* Whether writing to this file sends the data to another computer. */
+static __always_inline bool is_on_network(struct inode *inode)
+{
+	struct super_block *sb = inode->i_sb;
+	char subtype[8] = {};
+
+	switch (sb->s_magic) {
+	case NFS_MAGIC:
+	case SMB1_MAGIC:
+	case SMB2_MAGIC:
+	case CEPH_MAGIC:
+	case AFS_MAGIC:
+	case P9_MAGIC:
+		return true;
+	case FUSE_MAGIC:
+		/* Only the program behind it knows where the data goes, so expect
+		 * the worst, such as sshfs. Exceptions are filesystems on a disk
+		 * and the one that gives Flatpak programs access to local files. */
+		if (sb->s_bdev)
+			return false;
+		bpf_probe_read_kernel_str(subtype, sizeof(subtype), sb->s_subtype);
+		return __builtin_memcmp(subtype, "portal", 7) != 0;
+	}
+	return false;
+}
+
+/* Applies the policy to a regular file that is about to be written. */
+static __always_inline int check_write(struct file *file)
 {
 	const struct policy *policy;
 	struct inode *inode = file->f_inode;
 	struct mark *mark = get_mark();
-	__u8 level, action;
+	__u8 level, action, kind;
 
 	if (!mark)
 		return 0;
@@ -396,8 +503,16 @@ static __always_inline int check_usb_write(struct file *file)
 	policy = get_policy();
 	if (!policy || level >= LEVELS)
 		return 0;
-	action = policy->usb[level];
-	if (action == ALLOW || !is_on_usb(inode))
+	if (is_on_usb(inode)) {
+		action = policy->usb[level];
+		kind = EVENT_USB_WRITE;
+	} else if (is_on_network(inode)) {
+		action = policy->network[level];
+		kind = EVENT_NETWORK_WRITE;
+	} else {
+		return 0;
+	}
+	if (action == ALLOW)
 		return 0;
 	if (action == BLOCK)
 		action = policy->enforce ? BLOCK : WOULD_BLOCK;
@@ -405,7 +520,7 @@ static __always_inline int check_usb_write(struct file *file)
 		mark->reported_inode = inode->i_ino;
 		if (action != AUDIT)
 			count_block(policy);
-		send_file_event(EVENT_USB_WRITE, level, action, &file->f_path);
+		send_file_event(kind, level, action, &file->f_path);
 	}
 	return action == BLOCK ? -EPERM : 0;
 }
@@ -425,7 +540,7 @@ int BPF_PROG(coloa_file_open, struct file *file)
 		/* Later writes are checked too. Failing here already keeps
 		 * O_TRUNC from emptying a file that cannot be written. */
 		bpf_rcu_read_lock();
-		ret = check_usb_write(file);
+		ret = check_write(file);
 		bpf_rcu_read_unlock();
 		if (ret)
 			return ret;
@@ -492,7 +607,7 @@ int BPF_PROG(coloa_file_permission, struct file *file, int mask)
 			*level = mark->level;
 		return 0;
 	}
-	return check_usb_write(file);
+	return check_write(file);
 }
 
 /* A new process starts with the mark of its parent. */
@@ -624,9 +739,201 @@ int BPF_PROG(coloa_ptrace, struct task_struct *child, unsigned int mode)
 	return action == BLOCK ? -EPERM : 0;
 }
 
+static __always_inline void set_ipv4(struct destination *to, __be32 address)
+{
+	__builtin_memset(to->address, 0, 10);
+	to->address[10] = 0xff;
+	to->address[11] = 0xff;
+	__builtin_memcpy(&to->address[12], &address, 4);
+}
+
+/* Reads an address that a program has given. Returns false if there is none,
+ * or if the kernel ignores it. */
+static __always_inline bool read_address(struct destination *to, const void *from, int len)
+{
+	struct sockaddr_in6 v6 = {};
+	struct sockaddr_in v4 = {};
+	__u16 family;
+
+	if (!from || len < (int)sizeof(family) ||
+	    bpf_probe_read_kernel(&family, sizeof(family), from))
+		return false;
+	/* IPv4 sockets also accept addresses that do not say AF_INET. */
+	if (to->family == AF_INET || family == AF_INET) {
+		if (len < (int)sizeof(v4) ||
+		    bpf_probe_read_kernel(&v4, sizeof(v4), from))
+			return false;
+		set_ipv4(to, v4.sin_addr.s_addr);
+		to->port = v4.sin_port;
+		return true;
+	}
+	/* The scope ID at the end is optional. */
+	if (family != AF_INET6 || len < 24 ||
+	    bpf_probe_read_kernel(&v6, 24, from))
+		return false;
+	__builtin_memcpy(to->address, &v6.sin6_addr, 16);
+	to->port = v6.sin6_port;
+	return true;
+}
+
+/* Reads the address that a socket is connected to, if there is one. */
+static __always_inline bool read_peer(struct destination *to, struct sock *sk)
+{
+	struct in6_addr v6;
+	__be32 v4;
+
+	to->port = sk->__sk_common.skc_dport;
+	if (to->family == AF_INET) {
+		v4 = sk->__sk_common.skc_daddr;
+		set_ipv4(to, v4);
+		return v4;
+	}
+	v6 = sk->__sk_common.skc_v6_daddr;
+	__builtin_memcpy(to->address, &v6, 16);
+	return v6.in6_u.u6_addr32[0] | v6.in6_u.u6_addr32[1] |
+	       v6.in6_u.u6_addr32[2] | v6.in6_u.u6_addr32[3];
+}
+
+/* This computer, or a network that the configuration allows. */
+static __always_inline bool may_receive(const struct destination *to)
+{
+	struct network key = { .prefix = 128 };
+	const __u32 *part = (const __u32 *)key.address;
+
+	__builtin_memcpy(key.address, to->address, 16);
+	if (!part[0] && !part[1]) {
+		/* 127.0.0.0/8, and 0.0.0.0, which means the same here. */
+		if (!key.address[8] && !key.address[9] && key.address[10] == 0xff &&
+		    key.address[11] == 0xff && (key.address[12] == 127 || !part[3]))
+			return true;
+		/* ::1 and :: */
+		if (!part[2] && !key.address[12] && !key.address[13] &&
+		    !key.address[14] && key.address[15] <= 1)
+			return true;
+	}
+	return bpf_map_lookup_elem(&allowed_networks, &key);
+}
+
+/* Applies the network policy to a socket. `to` is zero except for the family if
+ * the destination is not known. */
+static __always_inline int check_destination(struct sock *sk, const struct destination *to,
+					     const struct policy *policy, __u8 level,
+					     bool known)
+{
+	__u8 action = policy->network[level];
+	struct report *report;
+	struct event *event;
+
+	if (known && may_receive(to))
+		return 0;
+	if (action == BLOCK)
+		action = policy->enforce ? BLOCK : WOULD_BLOCK;
+	report = bpf_sk_storage_get(&reports, sk, 0, BPF_SK_STORAGE_GET_F_CREATE);
+	if (!report || report->level < level ||
+	    __builtin_memcmp(&report->to, to, sizeof(*to))) {
+		if (report) {
+			report->to = *to;
+			report->level = level;
+		}
+		if (action != AUDIT)
+			count_block(policy);
+		event = new_event(EVENT_NETWORK, level, action);
+		if (event) {
+			event->to = *to;
+			add_program(event);
+			bpf_ringbuf_submit(event, 0);
+		}
+	}
+	return action == BLOCK ? -EPERM : 0;
+}
+
+static __always_inline bool is_local_family(__u16 family)
+{
+	return family == AF_UNSPEC || family == AF_UNIX || family == AF_NETLINK ||
+	       family == AF_ALG;
+}
+
+/* Fails early, so that programs report a clear error. */
+SEC("lsm/socket_connect")
+int BPF_PROG(coloa_connect, struct socket *sock, void *address, int len)
+{
+	const struct policy *policy = get_policy();
+	struct mark *mark = get_mark();
+	struct destination to = {};
+	struct sock *sk = sock->sk;
+	__u16 family = 0;
+	__u8 level;
+	bool known;
+
+	if (!mark || !policy || !sk)
+		return 0;
+	level = mark->level;
+	if (level >= LEVELS || policy->network[level] == ALLOW)
+		return 0;
+	to.family = sk->__sk_common.skc_family;
+	if (is_local_family(to.family) || BPF_CORE_READ_BITFIELD(sk, sk_kern_sock))
+		return 0;
+	/* This ends a connection. */
+	bpf_probe_read_kernel(&family, sizeof(family), address);
+	if (family == AF_UNSPEC)
+		return 0;
+	known = (to.family == AF_INET || to.family == AF_INET6) &&
+		read_address(&to, address, len);
+	return check_destination(sk, &to, policy, level, known);
+}
+
+/* Runs for everything that is sent, also by write(), sendfile() and io_uring.
+ * The connection may be older than the mark. */
+SEC("lsm/socket_sendmsg")
+int BPF_PROG(coloa_sendmsg, struct socket *sock, struct msghdr *msg, int size)
+{
+	const struct policy *policy;
+	struct mark *mark = get_mark();
+	struct destination to = {}, peer = {};
+	struct sock *sk = sock->sk;
+	bool named, connected;
+	__u16 family, protocol;
+	__u8 level;
+	int ret;
+
+	if (!mark || !sk)
+		return 0;
+	policy = get_policy();
+	level = mark->level;
+	if (!policy || level >= LEVELS || policy->network[level] == ALLOW)
+		return 0;
+	family = sk->__sk_common.skc_family;
+	/* Network filesystems have sockets of their own. Failing there would break
+	 * the filesystem for everyone. Their files are checked in check_write. */
+	if (is_local_family(family) || BPF_CORE_READ_BITFIELD(sk, sk_kern_sock))
+		return 0;
+	to.family = peer.family = family;
+	if (family != AF_INET && family != AF_INET6)
+		return check_destination(sk, &to, policy, level, false);
+
+	named = read_address(&to, msg->msg_name, msg->msg_namelen);
+	connected = read_peer(&peer, sk);
+	if (named) {
+		ret = check_destination(sk, &to, policy, level, true);
+		/* A stream ignores the address if it is connected. */
+		if (ret || sk->sk_type != SOCK_STREAM)
+			return ret;
+	}
+	if (connected)
+		return check_destination(sk, &peer, policy, level, true);
+	protocol = sk->sk_protocol;
+	if (named || protocol == IPPROTO_TCP || protocol == IPPROTO_UDP ||
+	    protocol == IPPROTO_UDPLITE || protocol == IPPROTO_MPTCP_)
+		return 0; /* Not connected, so nothing is sent. */
+	/* Others, such as SCTP, keep their addresses elsewhere. */
+	__builtin_memset(peer.address, 0, sizeof(peer.address));
+	peer.port = 0;
+	return check_destination(sk, &peer, policy, level, false);
+}
+
 /* An allowed program may only load code that root installed. This stops
  * LD_PRELOAD and similar ways to run other code under its name. The hook also
- * covers writing to USB disks through shared memory. */
+ * covers writing to files through shared memory. */
 SEC("lsm/mmap_file")
 int BPF_PROG(coloa_mmap, struct file *file, unsigned long reqprot,
 	     unsigned long prot, unsigned long flags)
@@ -641,7 +948,7 @@ int BPF_PROG(coloa_mmap, struct file *file, unsigned long reqprot,
 	/* Writes to shared memory do not go through file_permission. Checking the
 	 * file and not prot also covers a later mprotect(). */
 	if ((flags & MAP_SHARED) && (file->f_mode & FMODE_WRITE) &&
-	    (inode->i_mode & S_IFMT) == S_IFREG && check_usb_write(file))
+	    (inode->i_mode & S_IFMT) == S_IFREG && check_write(file))
 		return -EPERM;
 	if (!(prot & PROT_EXEC))
 		return 0;
