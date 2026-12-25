@@ -1,6 +1,6 @@
 # Coloa DLP: spec
 
-Trạng thái: đã xong bản 1 và phần USB của bản 2.
+Trạng thái: đã xong bản 1 và bản 2.
 
 Coloa DLP là agent chống lộ dữ liệu cho Linux. Agent quét nội dung file, gắn nhãn mức độ nhạy cảm, rồi dùng eBPF LSM để chặn chương trình không được phép đọc file nhạy cảm.
 
@@ -12,10 +12,11 @@ Coloa DLP là agent chống lộ dữ liệu cho Linux. Agent quét nội dung f
 - Lưu nhãn ngay trên file bằng xattr.
 - Chặn hoặc ghi log khi một chương trình mở file nhạy cảm để đọc.
 - Chặn hoặc ghi log khi một chương trình đã đọc file nhạy cảm ghi ra ổ USB.
+- Chặn hoặc ghi log khi một chương trình đã đọc file nhạy cảm gửi dữ liệu ra network.
 - Theo dõi file mới và file vừa sửa để quét lại.
 - Log sự kiện và công cụ dòng lệnh.
 
-**Chưa có:** network, clipboard, PDF, OCR, giao diện đồ hoạ, máy chủ quản lý tập trung. Mục 11 ghi thứ tự làm tiếp.
+**Chưa có:** clipboard, PDF, OCR, giao diện đồ hoạ, máy chủ quản lý tập trung. Mục 11 ghi thứ tự làm tiếp.
 
 ## 2. Mô hình đe doạ
 
@@ -149,6 +150,24 @@ Việc ghi được kiểm tra ở `file_open`, ở `file_permission` cho từng
 
 Ổ nào là USB thì daemon xác định qua `/sys`, 2 giây một lần. Ổ mã hoá, RAID và loop được tính là USB nếu có bất kỳ lớp nào bên dưới nằm trên USB. Daemon chỉ báo cho kernel danh sách ổ **không phải** USB, theo `diskseq`, là số mà kernel không bao giờ dùng lại. Ổ chưa được xem xét thì coi là USB, nên cắm ổ mới vào rồi ghi thật nhanh cũng không lọt.
 
+**Gửi ra network:**
+
+Phần này dùng chung dấu trên process với phần USB. Process bị đánh dấu mà gửi dữ liệu thì áp dụng policy `[network]`.
+
+- `socket_connect` kiểm tra lúc kết nối, để chương trình báo lỗi rõ ràng.
+- `socket_sendmsg` kiểm tra mọi lần gửi, vì kết nối có thể đã mở trước khi process bị đánh dấu. Hook này cũng chạy khi gửi bằng `write()`, `sendfile()`, `splice()` và khi TCP Fast Open vừa kết nối vừa gửi.
+- Với TCP, địa chỉ được kiểm tra là đầu bên kia của kết nối. Với UDP, đó là địa chỉ ghi trong lệnh gửi, nếu có.
+- Luôn được gửi tới chính máy này (`127.0.0.0/8` và `::1`), vì phân giải tên miền thường đi qua đó. Cũng được gửi tới các mạng trong `allowed`.
+- Socket thuộc loại khác, như vsock hay Bluetooth, thì không biết gửi đi đâu, nên coi như gửi ra ngoài. Unix socket và netlink thì không tính.
+- Mỗi socket chỉ ghi log một lần cho mỗi đích liên tiếp.
+
+Ghi file vào ổ mạng cũng là gửi ra network, và cũng theo policy `[network]`:
+
+- Các hệ thống file NFS, SMB, CephFS, AFS và 9P.
+- Mọi hệ thống file FUSE không nằm trên ổ đĩa, vì kernel không biết chương trình phía sau gửi dữ liệu đi đâu. `sshfs` là một ví dụ. Ngoại lệ là `portal`, nơi ứng dụng Flatpak truy cập file trên máy.
+- `allowed` không áp dụng cho ổ mạng.
+- Socket do kernel tự mở cho ổ mạng thì không bị chặn, vì chặn ở đó sẽ làm hỏng ổ mạng của mọi người dùng.
+
 **Policy áp dụng cho mọi uid, kể cả root.** Chỉ process `coload` được miễn. Worker không cần, vì nó nhận file đã mở sẵn.
 
 **Khi có lỗi:**
@@ -217,6 +236,12 @@ internal     = "audit"
 confidential = "block"
 secret       = "block"
 
+[network]
+internal     = "allow"
+confidential = "audit"
+secret       = "block"
+allowed      = ["10.0.0.0/8"]
+
 [[rule]]
 name = "employee-id"
 regex = 'NV\d{6}'
@@ -224,7 +249,9 @@ min_count = 5
 level = "internal"
 ```
 
-- `[usb]` không có khoá `public`, vì đọc file `public` không làm process bị đánh dấu.
+- `[network]` có hai cách dùng chính. Mặc định là `confidential = "audit"`: dữ liệu cá nhân vẫn gửi ra được và để lại log. Cách chặt hơn là `confidential = "block"`; khi đó trình duyệt hay ứng dụng chat đã mở file như vậy không gửi được gì cho đến khi khởi động lại.
+- `allowed` nhận dải mạng hoặc một địa chỉ, IPv4 hoặc IPv6. Không nhận tên miền.
+- `[usb]` và `[network]` không có khoá `public`, vì đọc file `public` không làm process bị đánh dấu.
 - `mode` mặc định là `audit`. Quản trị viên xem log trước, rồi mới chuyển sang `enforce`.
 - `exclude` là các mẫu glob so với đường dẫn đầy đủ. `*` không khớp dấu `/`, còn `**` thì khớp. Loại một thư mục là loại mọi thứ bên trong.
 - Trong chế độ `audit`, sự kiện đáng lẽ bị chặn được ghi với `"action": "would_block"`.
@@ -255,6 +282,8 @@ Log ở `/var/log/coloa/events.jsonl`, chỉ root đọc được, mỗi dòng m
 | `ptrace` | Một process định gắn vào chương trình được phép |
 | `load_code` | Chương trình được phép định nạp mã không thuộc root |
 | `usb_write` | Process đã đọc file có nhãn định ghi ra ổ USB. `level` là mức cao nhất nó từng đọc, `path` là file trên USB |
+| `network` | Process đã đọc file có nhãn định gửi dữ liệu ra network. `to` là địa chỉ và cổng |
+| `network_write` | Process đã đọc file có nhãn định ghi vào ổ mạng |
 | `label` | Một lần quét đổi mức của file |
 | `scan_skipped` | Không quét được file |
 | `bad_label` | Nhãn trên file sai định dạng |
@@ -292,6 +321,16 @@ Log và kết quả của `coloa scan` chỉ ghi tên luật và số lần kh�
 - Ổ trong máy vừa được gắn có thể bị coi là USB trong tối đa 2 giây.
 - Shell mở file đích trước khi chạy lệnh, nên `cat file > /usb/x` bị chặn nhưng vẫn để lại file rỗng.
 
+**Gửi ra network:**
+
+- Các đường không truyền dấu ở phần USB cũng áp dụng ở đây.
+- Process bị đánh dấu có thể nhờ chương trình khác trên máy gửi giúp, ví dụ proxy, đường hầm SSH đã mở sẵn, Docker, hoặc máy chủ phân giải tên miền.
+- Với cấu hình mặc định, dữ liệu `confidential` vẫn gửi ra được, chỉ để lại log.
+- Địa chỉ network của chính máy này, khác `127.0.0.0/8` và `::1`, thì tính là bên ngoài.
+- Hệ thống file FUSE chỉ dùng trên máy, như ổ mã hoá, cũng bị tính là ổ mạng.
+- Người dùng có thể tự viết hệ thống file FUSE và đặt tên là `portal` để lách.
+- NFS, SMB và `sshfs` thật chưa được thử. Test hiện dùng 9P và `ntfs-3g`.
+
 ## 11. Thứ tự thực hiện
 
 Bản 1 đã xong cả sáu bước:
@@ -307,7 +346,7 @@ Bản 1 đã xong cả sáu bước:
 
 **Sau bản 1:**
 
-- Bản 2: USB (đã xong) và network.
+- Bản 2 (đã xong): USB và network.
 - Bản 3: PDF, clipboard, subvolume của btrfs, nhãn đi theo dữ liệu khi chương trình lưu ra file mới.
 
 ## 12. Test end-to-end
@@ -333,6 +372,11 @@ Test chặn chạy trong VM QEMU, không chạy trên máy đang làm việc, v�
 | 12 | Copy qua pipe, named pipe, `/tmp`, process con, thread khác, `mmap` | Không có dữ liệu nhạy cảm trên USB |
 | 13 | Copy ra ổ ảo đặt trên USB: device mapper và file ảnh gắn qua loop | `EPERM` |
 | 14 | Process khác copy file `public` ra USB; copy file `confidential` sang ổ trong máy | Được |
+| 15 | Gửi file `secret` ra ngoài qua TCP, UDP, IPv6, `sendfile`, `splice`, TCP Fast Open, kết nối mở sẵn, hoặc trả lời client | `EPERM`, có log, bên nhận không có gì |
+| 16 | Gửi file `secret` tới `127.0.0.1`, `::1` hoặc mạng trong `allowed` | Được |
+| 17 | Ghi file `secret` vào ổ 9P hoặc FUSE | `EPERM`, có log |
+| 18 | `confidential = "audit"`: gửi file `confidential` ra ngoài | Được, có log một lần cho mỗi kết nối |
+| 19 | `confidential = "block"`: gửi file `confidential` ra ngoài | `EPERM` |
 
 **Hiệu năng.** Đo trong VM, mỗi thao tác lặp nhiều lần, lấy lần nhanh nhất trong 9 lần:
 
@@ -343,6 +387,7 @@ Test chặn chạy trong VM QEMU, không chạy trên máy đang làm việc, v�
 | Ghi 1 byte | 0,69 µs | 0,80 µs | 0,88 µs |
 | Ghi rồi đọc 1 byte qua pipe | 0,72 µs | 1,03 µs | 1,09 µs |
 | Tạo process rồi chờ nó thoát | 145 µs | 149 µs | 164 µs |
+| Gửi và nhận một gói UDP trong máy | 3,32 µs | 3,65 µs | 3,74 µs |
 
 Chưa đo trực tiếp ảnh hưởng tới công việc thật như build một dự án.
 
