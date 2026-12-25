@@ -1,6 +1,7 @@
 //! Loads the eBPF programs and keeps their settings up to date.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fs::{self, DirBuilder, File};
 use std::io;
 use std::mem::MaybeUninit;
@@ -10,12 +11,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use anyhow::{Context, Result, ensure};
-use coloa_common::config::{Action, Mode, Policy};
+use coloa_common::config::{Action, Config, Mode};
 use coloa_common::label::Level;
 use libbpf_rs::skel::{OpenSkel, SkelBuilder};
 use libbpf_rs::{Link, MapCore, MapFlags, RingBuffer, RingBufferBuilder};
 use rustix::process::{PidfdFlags, getpid, pidfd_open};
 
+use crate::disks;
 use crate::log::{Access, Event};
 
 #[allow(clippy::all, dead_code, unused_imports, unsafe_op_in_unsafe_fn)]
@@ -37,6 +39,8 @@ pub struct Enforcer {
     /// Filled by the callback of `ring`.
     events: Rc<RefCell<Vec<Vec<u8>>>>,
     programs: Vec<Program>,
+    /// What the kernel has been told.
+    internal_disks: HashSet<u64>,
 }
 
 /// One entry of `allowed_programs`.
@@ -83,6 +87,7 @@ impl Enforcer {
             ring,
             events,
             programs: Vec::new(),
+            internal_disks: HashSet::new(),
         })
     }
 
@@ -96,9 +101,20 @@ impl Enforcer {
             .with_context(|| format!("cannot create {PIN_DIR}"))?;
         let progs = &self.skel.progs;
         for (name, link) in [
-            ("file_open", progs.coloa_file_open.attach_lsm()),
-            ("ptrace", progs.coloa_ptrace.attach_lsm()),
-            ("mmap", progs.coloa_mmap.attach_lsm()),
+            // First everything that spreads marks, then what creates them.
+            ("fork", progs.coloa_fork.attach()),
+            ("exec", progs.coloa_exec.attach()),
+            ("pipe_read", progs.coloa_pipe_read.attach()),
+            ("pipe_free", progs.coloa_pipe_free.attach()),
+            ("fill_pipe", progs.coloa_fill_pipe.attach()),
+            ("splice", progs.coloa_splice.attach()),
+            ("splice_done", progs.coloa_splice_done.attach()),
+            ("tee", progs.coloa_tee.attach()),
+            ("tee_done", progs.coloa_tee_done.attach()),
+            ("file_permission", progs.coloa_file_permission.attach()),
+            ("ptrace", progs.coloa_ptrace.attach()),
+            ("mmap", progs.coloa_mmap.attach()),
+            ("file_open", progs.coloa_file_open.attach()),
         ] {
             let link: Result<Link, _> = link;
             let mut link = link.with_context(|| format!("cannot attach {name}"))?;
@@ -119,15 +135,20 @@ impl Enforcer {
         fs::remove_dir_all(PIN_DIR)
     }
 
-    pub fn set_policy(&mut self, mode: Mode, policy: &Policy) -> Result<()> {
+    pub fn set_policy(&mut self, config: &Config) -> Result<()> {
         // The order and values must match `struct policy` in the eBPF code.
+        let (policy, usb) = (&config.policy, &config.usb);
         let actions = [
             policy.public,
             policy.internal,
             policy.confidential,
             policy.secret,
+            Action::Allow,
+            usb.internal,
+            usb.confidential,
+            usb.secret,
         ];
-        let mut value = vec![u8::from(mode == Mode::Enforce)];
+        let mut value = vec![u8::from(config.mode == Mode::Enforce)];
         value.extend(actions.map(|action| match action {
             Action::Allow => 0,
             Action::Audit => 1,
@@ -190,6 +211,21 @@ impl Enforcer {
             }
         }
         self.programs = programs;
+    }
+
+    /// Tells the kernel which disks are not on USB. Must be called often: until
+    /// then, a new disk counts as USB.
+    pub fn refresh_disks(&mut self) -> Result<()> {
+        let disks = disks::internal_disks(Path::new("/sys")).context("cannot list the disks")?;
+        let map = &self.skel.maps.internal_disks;
+        for disk in self.internal_disks.difference(&disks) {
+            map.delete(&disk.to_ne_bytes())?;
+        }
+        for disk in disks.difference(&self.internal_disks) {
+            map.update(&disk.to_ne_bytes(), &[1], MapFlags::ANY)?;
+        }
+        self.internal_disks = disks;
+        Ok(())
     }
 
     fn allow(&self, file: &File) -> Result<()> {
@@ -264,7 +300,8 @@ fn parse_event(data: &[u8]) -> Option<Event<'static>> {
             access.exe = program_of(access.pid);
             Event::Ptrace(access)
         }
-        _ => Event::LoadCode(access),
+        2 => Event::LoadCode(access),
+        _ => Event::UsbWrite(access),
     })
 }
 

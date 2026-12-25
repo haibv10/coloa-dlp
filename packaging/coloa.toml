@@ -21,6 +21,13 @@ secret = "block"
 # interpreters or tools like cp: anyone could use them to copy the files.
 allowed_programs = []
 
+# What happens when a program that has read a file of each level writes to a USB
+# disk. This also applies to allowed_programs, and lasts until the program exits.
+[usb]
+internal = "audit"
+confidential = "block"
+secret = "block"
+
 # Rules of your own. This one marks files with at least 5 employee numbers.
 # [[rule]]
 # name = "employee-id"
