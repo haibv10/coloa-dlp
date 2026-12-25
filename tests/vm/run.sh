@@ -43,7 +43,7 @@ add_program() {
 		cp -L "$lib" "$root$lib"
 	done
 }
-for program in setfattr setpriv strace dmsetup; do
+for program in setfattr setpriv strace dmsetup ntfs-3g; do
 	add_program "$(command -v "$program")"
 done
 for program in coloa coload coloa-worker; do
@@ -55,6 +55,8 @@ add_program "$build/reader"
 cp "$root/bin/reader" "$root/bin/other"
 gcc -Wall -Werror -pthread "$src/mover.c" -o "$build/mover"
 add_program "$build/mover"
+gcc -Wall -Werror "$src/peer.c" -o "$build/peer"
+add_program "$build/peer"
 # The cat and cp of the distribution work differently from those of busybox.
 mkdir "$root/dist"
 for program in cat cp; do
@@ -66,9 +68,9 @@ gcc -Wall -Werror -shared -fPIC "$src/preload.c" -o "$root/bin/preload.so"
 
 [ "$fs" != btrfs ] || add_program "$(command -v btrfs)"
 
-modules="usb-storage nls_iso8859-1"
+modules="usb-storage nls_iso8859-1 9p 9pnet_virtio vsock"
 [ "$fs" = ext4 ] || modules="$modules $fs"
-for module in $(modprobe --show-depends -a $modules | awk '$1 == "insmod" {print $2}'); do
+for module in $(modprobe --show-depends -a $modules | awk '$1 == "insmod" && !seen[$2]++ {print $2}'); do
 	name=$(basename "$module" .zst)
 	zstd -qdc "$module" >"$root/modules/$name"
 	echo "$name" >>"$root/modules/order"
@@ -76,6 +78,9 @@ done
 printf 'root:x:0:0::/:/bin/sh\ncoloa:x:990:990::/:/bin/false\n' >"$root/etc/passwd"
 cp "$repo/packaging/coloa.toml" "$root/etc/coloa/coloa.toml"
 install -m 755 "$src/init.sh" "$root/init"
+# ntfs-3g uses FUSE. For the kernel, that could be any program, such as sshfs.
+truncate -s 8M "$root/ntfs.img"
+mkfs.ntfs -qF "$root/ntfs.img" >/dev/null 2>&1
 (cd "$root" && find . | cpio -o -H newc -R 0:0 --quiet | gzip -1) >"$build/initramfs.gz"
 
 truncate -s 512M "$build/disk.img"
@@ -93,11 +98,14 @@ for disk in stick stick2 stick3; do
 		-device "usb-storage,drive=$disk,serial=$disk")
 done
 
+# A directory of this computer, which the virtual machine mounts over 9P.
+mkdir -m 777 "$build/share"
 timeout 120 qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G \
 	-nodefaults -no-reboot -display none -serial stdio \
 	-kernel "$kernel" -initrd "$build/initramfs.gz" \
 	-drive "file=$build/disk.img,format=raw,if=virtio" \
 	-drive "file=$build/internal.img,format=raw,if=virtio" "${usb[@]}" \
+	-virtfs "local,path=$build/share,mount_tag=share,security_model=none" \
 	-append "console=ttyS0 quiet panic=-1 fstype=$fs" </dev/null | tee "$build/log"
 
 grep -q 'RESULT: [0-9]* passed, 0 failed' "$build/log"
