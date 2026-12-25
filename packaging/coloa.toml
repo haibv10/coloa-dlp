@@ -1,0 +1,29 @@
+# Configuration of Coloa DLP. After a change, run: systemctl reload coload
+# All settings are described in docs/spec.md.
+
+# "audit" only logs what would be blocked. When the log shows nothing that
+# should have been allowed, change this to "enforce".
+mode = "audit"
+
+[scan]
+paths = ["/home"]
+exclude = ["**/.git/**", "**/node_modules/**", "**/target/**"]
+
+# What happens when a program opens a file of each level for reading:
+# "allow", "audit" (allow and log) or "block" (only allowed_programs may read).
+[policy]
+public = "allow"
+internal = "allow"
+confidential = "audit"
+secret = "block"
+
+# Full paths of programs that may read blocked files. Do not add shells, script
+# interpreters or tools like cp: anyone could use them to copy the files.
+allowed_programs = []
+
+# Rules of your own. This one marks files with at least 5 employee numbers.
+# [[rule]]
+# name = "employee-id"
+# regex = 'NV\d{6}'
+# min_count = 5
+# level = "internal"
