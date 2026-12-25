@@ -1,0 +1,16 @@
+[package]
+name = "coloa"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+coloa-common.workspace = true
+coloa-scan.workspace = true
+humantime.workspace = true
+libbpf-rs.workspace = true
+libc.workspace = true
+serde_json.workspace = true
