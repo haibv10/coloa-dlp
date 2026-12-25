@@ -43,7 +43,7 @@ add_program() {
 		cp -L "$lib" "$root$lib"
 	done
 }
-for program in setfattr setpriv strace; do
+for program in setfattr setpriv strace dmsetup; do
 	add_program "$(command -v "$program")"
 done
 for program in coloa coload coloa-worker; do
@@ -53,17 +53,26 @@ done
 gcc -Wall -Werror "$src/reader.c" -o "$build/reader"
 add_program "$build/reader"
 cp "$root/bin/reader" "$root/bin/other"
+gcc -Wall -Werror -pthread "$src/mover.c" -o "$build/mover"
+add_program "$build/mover"
+# The cat and cp of the distribution work differently from those of busybox.
+mkdir "$root/dist"
+for program in cat cp; do
+	add_program "$(command -v "$program")"
+	mv "$root/bin/$program" "$root/dist/"
+	ln -s busybox "$root/bin/$program"
+done
 gcc -Wall -Werror -shared -fPIC "$src/preload.c" -o "$root/bin/preload.so"
 
 [ "$fs" != btrfs ] || add_program "$(command -v btrfs)"
 
-if [ "$fs" != ext4 ]; then
-	for module in $(modprobe --show-depends "$fs" | awk '$1 == "insmod" {print $2}'); do
-		name=$(basename "$module" .zst)
-		zstd -qdc "$module" >"$root/modules/$name"
-		echo "$name" >>"$root/modules/order"
-	done
-fi
+modules="usb-storage nls_iso8859-1"
+[ "$fs" = ext4 ] || modules="$modules $fs"
+for module in $(modprobe --show-depends -a $modules | awk '$1 == "insmod" {print $2}'); do
+	name=$(basename "$module" .zst)
+	zstd -qdc "$module" >"$root/modules/$name"
+	echo "$name" >>"$root/modules/order"
+done
 printf 'root:x:0:0::/:/bin/sh\ncoloa:x:990:990::/:/bin/false\n' >"$root/etc/passwd"
 cp "$repo/packaging/coloa.toml" "$root/etc/coloa/coloa.toml"
 install -m 755 "$src/init.sh" "$root/init"
@@ -71,11 +80,24 @@ install -m 755 "$src/init.sh" "$root/init"
 
 truncate -s 512M "$build/disk.img"
 "mkfs.$fs" -q "$build/disk.img"
+# A second internal disk, and three USB sticks: one to use as it is, and two for
+# a device on top of a stick and for an image file on a stick.
+for disk in internal:64M stick:64M stick2:64M stick3:128M; do
+	size=${disk#*:} disk=${disk%:*}
+	truncate -s "$size" "$build/$disk.img"
+	mkfs.vfat "$build/$disk.img" >/dev/null
+done
+usb=(-device qemu-xhci)
+for disk in stick stick2 stick3; do
+	usb+=(-drive "if=none,id=$disk,file=$build/$disk.img,format=raw"
+		-device "usb-storage,drive=$disk,serial=$disk")
+done
 
 timeout 120 qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G \
 	-nodefaults -no-reboot -display none -serial stdio \
 	-kernel "$kernel" -initrd "$build/initramfs.gz" \
 	-drive "file=$build/disk.img,format=raw,if=virtio" \
+	-drive "file=$build/internal.img,format=raw,if=virtio" "${usb[@]}" \
 	-append "console=ttyS0 quiet panic=-1 fstype=$fs" </dev/null | tee "$build/log"
 
 grep -q 'RESULT: [0-9]* passed, 0 failed' "$build/log"

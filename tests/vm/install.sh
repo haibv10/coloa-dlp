@@ -58,6 +58,10 @@ if [ ! -e /installed ]; then
 	sed -i 's/^mode = .*/mode = "enforce"/' /etc/coloa/coloa.toml
 	check "the service reloads" systemctl reload coload
 	check "enforce mode: file is blocked" blocked $key
+	echo "4111 1111 1111 1111" >/home/alice/card
+	check "card number is labelled" sh -c "coloa show /home/alice/card | grep -q confidential"
+	check "the internal disk does not count as USB" \
+		runuser -u alice -- sh -c "cat /home/alice/card >/home/alice/copy"
 	check "status works for users" sh -c "runuser -u alice coloa status | grep -q 'Mode: *enforce'"
 	systemctl kill -s KILL coload
 	check "killed service: file is still blocked" blocked $key

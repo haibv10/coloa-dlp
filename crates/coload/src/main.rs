@@ -1,6 +1,7 @@
 //! The Coloa daemon: labels files and controls the eBPF programs.
 
 mod daemon;
+mod disks;
 mod enforce;
 mod log;
 mod scope;

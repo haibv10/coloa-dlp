@@ -23,6 +23,9 @@ pub enum Event<'a> {
     Ptrace(Access),
     /// An allowed program tried to load code that is not from root.
     LoadCode(Access),
+    /// A program that has read a labelled file tried to write to a USB disk.
+    /// `level` is the highest level it has read.
+    UsbWrite(Access),
     /// A scan gave a file a new level.
     Label {
         level: Level,
