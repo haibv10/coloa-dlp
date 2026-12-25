@@ -1,24 +1,25 @@
-# Coloa DLP: spec phiên bản 1
+# Coloa DLP: spec
 
-Trạng thái: đã làm xong bản 1.
+Trạng thái: đã xong bản 1 và phần USB của bản 2.
 
 Coloa DLP là agent chống lộ dữ liệu cho Linux. Agent quét nội dung file, gắn nhãn mức độ nhạy cảm, rồi dùng eBPF LSM để chặn chương trình không được phép đọc file nhạy cảm.
 
 ## 1. Phạm vi
 
-**Có trong bản 1:**
+**Đã có:**
 
 - Quét và phân loại file text, `docx`, `xlsx`, `pptx`.
 - Lưu nhãn ngay trên file bằng xattr.
 - Chặn hoặc ghi log khi một chương trình mở file nhạy cảm để đọc.
+- Chặn hoặc ghi log khi một chương trình đã đọc file nhạy cảm ghi ra ổ USB.
 - Theo dõi file mới và file vừa sửa để quét lại.
 - Log sự kiện và công cụ dòng lệnh.
 
-**Chưa có trong bản 1:** USB, network, clipboard, PDF, OCR, giao diện đồ hoạ, máy chủ quản lý tập trung. Mục 11 ghi thứ tự làm tiếp.
+**Chưa có:** network, clipboard, PDF, OCR, giao diện đồ hoạ, máy chủ quản lý tập trung. Mục 11 ghi thứ tự làm tiếp.
 
 ## 2. Mô hình đe doạ
 
-| Đối tượng | Bản 1 có chống không |
+| Đối tượng | Có chống không |
 |---|---|
 | Người dùng thường vô ý mở file nhạy cảm bằng chương trình không được phép | Có |
 | Người dùng thường cố ý copy file bằng `cp`, `curl`, `python`… | Có |
@@ -127,6 +128,27 @@ Kernel gọi `ptrace_access_check` khi đang giữ spinlock `task_lock`. Hook n�
 - Daemon tìm lại các chương trình này 2 giây một lần, vì khi nâng cấp thì file được thay bằng file mới.
 - Process đang bị ptrace thì không được coi là chương trình được phép.
 
+**Ghi ra ổ USB:**
+
+Kernel không biết dữ liệu đang được ghi đến từ đâu, nên agent theo dõi process thay vì theo dõi dữ liệu.
+
+- Process đọc một file có nhãn từ `internal` trở lên thì bị đánh dấu bằng mức của file đó. Process đọc nhiều file thì giữ mức cao nhất. Dấu chỉ mất khi process thoát.
+- Process bị đánh dấu mà ghi file trên ổ USB thì áp dụng policy `[usb]`. Chương trình trong `allowed_programs` cũng bị áp dụng.
+- Mỗi process chỉ được ghi log một lần cho mỗi file liên tiếp, không phải một lần cho mỗi lệnh ghi.
+
+| Dấu truyền qua | Cách làm |
+|---|---|
+| Thread khác trong cùng process | Dấu nằm ở thread đầu tiên của process (`group_leader`) |
+| Process con | `task_alloc` chép dấu |
+| Chương trình mới do một thread chạy | `bprm_check_security` chép dấu sang thread đó, vì thread này sẽ thành thread đầu tiên |
+| Pipe | Người ghi đánh dấu pipe, người đọc nhận dấu khi đọc xong (`fexit/anon_pipe_read`), vì lúc bắt đầu đọc có thể chưa có dữ liệu |
+| Pipe, qua `sendfile`, `splice`, `tee` | Móc `splice_file_to_pipe`, `do_splice`, `do_tee`, vì các lệnh này không gọi `file_permission` cho pipe |
+| File trên tmpfs, như `/tmp` | Dấu nằm trong inode storage của file |
+
+Việc ghi được kiểm tra ở `file_open`, ở `file_permission` cho từng lần ghi, và ở `mmap_file` cho bộ nhớ chia sẻ. Kiểm tra ngay lúc mở file để `O_TRUNC` không xoá mất nội dung cũ trên USB.
+
+Ổ nào là USB thì daemon xác định qua `/sys`, 2 giây một lần. Ổ mã hoá, RAID và loop được tính là USB nếu có bất kỳ lớp nào bên dưới nằm trên USB. Daemon chỉ báo cho kernel danh sách ổ **không phải** USB, theo `diskseq`, là số mà kernel không bao giờ dùng lại. Ổ chưa được xem xét thì coi là USB, nên cắm ổ mới vào rồi ghi thật nhanh cũng không lọt.
+
 **Policy áp dụng cho mọi uid, kể cả root.** Chỉ process `coload` được miễn. Worker không cần, vì nó nhận file đã mở sẵn.
 
 **Khi có lỗi:**
@@ -190,6 +212,11 @@ allowed_programs = [
   "/usr/lib/libreoffice/program/soffice.bin",
 ]
 
+[usb]
+internal     = "audit"
+confidential = "block"
+secret       = "block"
+
 [[rule]]
 name = "employee-id"
 regex = 'NV\d{6}'
@@ -197,6 +224,7 @@ min_count = 5
 level = "internal"
 ```
 
+- `[usb]` không có khoá `public`, vì đọc file `public` không làm process bị đánh dấu.
 - `mode` mặc định là `audit`. Quản trị viên xem log trước, rồi mới chuyển sang `enforce`.
 - `exclude` là các mẫu glob so với đường dẫn đầy đủ. `*` không khớp dấu `/`, còn `**` thì khớp. Loại một thư mục là loại mọi thứ bên trong.
 - Trong chế độ `audit`, sự kiện đáng lẽ bị chặn được ghi với `"action": "would_block"`.
@@ -226,6 +254,7 @@ Log ở `/var/log/coloa/events.jsonl`, chỉ root đọc được, mỗi dòng m
 | `open` | Một chương trình mở file có mức `audit` hoặc `block`. `action` là `audit`, `block` hoặc `would_block` |
 | `ptrace` | Một process định gắn vào chương trình được phép |
 | `load_code` | Chương trình được phép định nạp mã không thuộc root |
+| `usb_write` | Process đã đọc file có nhãn định ghi ra ổ USB. `level` là mức cao nhất nó từng đọc, `path` là file trên USB |
 | `label` | Một lần quét đổi mức của file |
 | `scan_skipped` | Không quét được file |
 | `bad_label` | Nhãn trên file sai định dạng |
@@ -234,7 +263,9 @@ Mỗi file log tối đa 10 MiB. Daemon giữ 4 file cũ, từ `events.jsonl.1` 
 
 Log và kết quả của `coloa scan` chỉ ghi tên luật và số lần khớp. **Không bao giờ ghi nội dung nhạy cảm đã tìm thấy.**
 
-## 10. Giới hạn đã biết của bản 1
+## 10. Giới hạn đã biết
+
+**Quét, gắn nhãn và chặn đọc:**
 
 - File mới chưa có nhãn cho đến khi quét xong. Trong khoảng đó, mọi chương trình đều đọc được file.
 - File đã mở trước khi có nhãn thì vẫn đọc tiếp được qua fd cũ.
@@ -248,6 +279,18 @@ Log và kết quả của `coloa scan` chỉ ghi tên luật và số lần kh�
 - Khi daemon bị crash, chương trình được phép có thể tạm bị chặn cho đến khi daemon chạy lại.
 - Bảng số trong mã nguồn đôi khi trông giống số thẻ, nên có thể bị nhận nhầm là `confidential`.
 - Container và overlayfs chưa được kiểm tra.
+
+**Ghi ra USB:**
+
+- Dấu không truyền qua Unix socket, D-Bus, clipboard, bộ nhớ chia sẻ, `vmsplice`, hay file trên ổ đĩa nằm ngoài `scan.paths`. Ví dụ, copy qua `/var/tmp` thì lọt. Nên thêm các thư mục như vậy vào `scan.paths`.
+- File vừa được copy trong `scan.paths` thì chưa có nhãn cho đến khi quét xong, nên trong khoảng đó đọc nó không bị đánh dấu.
+- Dấu tồn tại đến khi process thoát. Sau khi trình quản lý file copy một file nhạy cảm, nó không copy được cả file thường ra USB cho đến khi khởi động lại.
+- Process đã đọc file trước khi daemon chạy, hoặc trước khi daemon bị crash và chạy lại, thì không có dấu.
+- Chỉ kiểm tra ghi file trên ổ USB. Điện thoại cắm qua MTP và việc ghi thẳng vào thiết bị như `/dev/sdb` không được kiểm tra.
+- Chỉ kiểm tra nội dung file, không kiểm tra tên file.
+- Mọi ổ USB đều bị áp dụng như nhau, kể cả ổ cứng gắn ngoài. Chưa có danh sách ổ được phép.
+- Ổ trong máy vừa được gắn có thể bị coi là USB trong tối đa 2 giây.
+- Shell mở file đích trước khi chạy lệnh, nên `cat file > /usb/x` bị chặn nhưng vẫn để lại file rỗng.
 
 ## 11. Thứ tự thực hiện
 
@@ -264,7 +307,7 @@ Bản 1 đã xong cả sáu bước:
 
 **Sau bản 1:**
 
-- Bản 2: USB và network.
+- Bản 2: USB (đã xong) và network.
 - Bản 3: PDF, clipboard, subvolume của btrfs, nhãn đi theo dữ liệu khi chương trình lưu ra file mới.
 
 ## 12. Test end-to-end
@@ -286,8 +329,22 @@ Test chặn chạy trong VM QEMU, không chạy trên máy đang làm việc, v�
 | 8 | `kill -9` daemon rồi đọc file `secret` | Vẫn bị chặn |
 | 9 | Chuyển sang `audit` rồi đọc file `secret` | Đọc được, log ghi `would_block` |
 | 10 | Nạp cấu hình sai cú pháp | Policy cũ vẫn chạy, có log lỗi |
+| 11 | Copy file `confidential` ra USB bằng `cp`, `cat >`, `dd` | `EPERM`, có log, file cũ trên USB còn nguyên |
+| 12 | Copy qua pipe, named pipe, `/tmp`, process con, thread khác, `mmap` | Không có dữ liệu nhạy cảm trên USB |
+| 13 | Copy ra ổ ảo đặt trên USB: device mapper và file ảnh gắn qua loop | `EPERM` |
+| 14 | Process khác copy file `public` ra USB; copy file `confidential` sang ổ trong máy | Được |
 
-**Hiệu năng.** Đo trong VM bằng cách mở và đóng một file 100.000 lần, lấy lần nhanh nhất trong 7 lần. Không có agent: khoảng 2,36 µs mỗi lần. Có agent: khoảng 2,75 µs, tức thêm khoảng 0,4 µs. Một lần build crate `coloa-common` mở file khoảng 7.000 lần, nên phần thêm vào ước tính là 3 ms. Chưa đo trực tiếp thời gian build khi có agent.
+**Hiệu năng.** Đo trong VM, mỗi thao tác lặp nhiều lần, lấy lần nhanh nhất trong 9 lần:
+
+| Thao tác | Không có agent | Có agent | Có agent, process bị đánh dấu |
+|---|---|---|---|
+| Mở và đóng file | 1,68 µs | 2,27 µs | 2,31 µs |
+| Đọc 1 byte | 0,47 µs | 0,58 µs | 0,57 µs |
+| Ghi 1 byte | 0,69 µs | 0,80 µs | 0,88 µs |
+| Ghi rồi đọc 1 byte qua pipe | 0,72 µs | 1,03 µs | 1,09 µs |
+| Tạo process rồi chờ nó thoát | 145 µs | 149 µs | 164 µs |
+
+Chưa đo trực tiếp ảnh hưởng tới công việc thật như build một dự án.
 
 ## 13. Yêu cầu hệ thống
 
