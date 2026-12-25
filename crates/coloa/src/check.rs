@@ -9,7 +9,7 @@ use libbpf_rs::btf::{Btf, types::Func};
 const LSM_LIST: &str = "/sys/kernel/security/lsm";
 
 /// Kernel functions Coloa depends on, and what each one is for.
-const FUNCTIONS: [(&str, &str); 17] = [
+const FUNCTIONS: [(&str, &str); 19] = [
     ("bpf_lsm_file_open", "LSM hook file_open"),
     (
         "bpf_lsm_ptrace_access_check",
@@ -17,6 +17,8 @@ const FUNCTIONS: [(&str, &str); 17] = [
     ),
     ("bpf_lsm_mmap_file", "LSM hook mmap_file"),
     ("bpf_lsm_file_permission", "LSM hook file_permission"),
+    ("bpf_lsm_socket_connect", "LSM hook socket_connect"),
+    ("bpf_lsm_socket_sendmsg", "LSM hook socket_sendmsg"),
     ("bpf_lsm_task_alloc", "LSM hook task_alloc"),
     (
         "bpf_lsm_bprm_check_security",
