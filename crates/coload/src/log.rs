@@ -26,6 +26,10 @@ pub enum Event<'a> {
     /// A program that has read a labelled file tried to write to a USB disk.
     /// `level` is the highest level it has read.
     UsbWrite(Access),
+    /// The same, for a file on a network filesystem.
+    NetworkWrite(Access),
+    /// The same, for a network connection.
+    Network(Connection),
     /// A scan gave a file a new level.
     Label {
         level: Level,
@@ -48,6 +52,17 @@ pub struct Access {
     pub action: &'static str,
     pub level: Level,
     pub path: String,
+    pub uid: u32,
+    pub pid: u32,
+    pub exe: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Connection {
+    pub action: &'static str,
+    pub level: Level,
+    /// Address and port, or what is known about it.
+    pub to: String,
     pub uid: u32,
     pub pid: u32,
     pub exe: String,

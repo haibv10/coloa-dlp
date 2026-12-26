@@ -123,7 +123,11 @@ timeout 240 qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G \
 	-nic user,model=virtio-net-pci,restrict=on \
 	-drive "file=$build/disk.qcow2,if=virtio" \
 	-drive "file=$build/seed.img,format=raw,if=virtio" </dev/null >"$build/log" || true
-grep -aE '^(---|PASS|FAIL|RESULT|→|[A-Z][a-z]{2} [0-9 ]{2} .*coload)' "$build/log" || tail -n 40 "$build/log"
+grep -aE '^(---|PASS|FAIL|RESULT|→|[A-Z][a-z]{2} [0-9 ]{2} .*coload)' "$build/log" || true
 
-grep -aq 'RESULT-1: [0-9]* passed, 0 failed' "$build/log" &&
-	grep -aq 'RESULT-2: [0-9]* passed, 0 failed' "$build/log"
+if ! grep -aq 'RESULT-1: [0-9]* passed, 0 failed' "$build/log" ||
+	! grep -aq 'RESULT-2: [0-9]* passed, 0 failed' "$build/log"; then
+	echo "--- end of the console"
+	tail -n 40 "$build/log"
+	exit 1
+fi

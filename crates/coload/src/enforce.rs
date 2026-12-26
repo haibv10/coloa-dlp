@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::fs::{self, DirBuilder, File};
 use std::io;
 use std::mem::MaybeUninit;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -13,12 +14,13 @@ use std::rc::Rc;
 use anyhow::{Context, Result, ensure};
 use coloa_common::config::{Action, Config, Mode};
 use coloa_common::label::Level;
+use coloa_common::subnet::Subnet;
 use libbpf_rs::skel::{OpenSkel, SkelBuilder};
 use libbpf_rs::{Link, MapCore, MapFlags, RingBuffer, RingBufferBuilder};
 use rustix::process::{PidfdFlags, getpid, pidfd_open};
 
 use crate::disks;
-use crate::log::{Access, Event};
+use crate::log::{Access, Connection, Event};
 
 #[allow(clippy::all, dead_code, unused_imports, unsafe_op_in_unsafe_fn)]
 mod skel {
@@ -41,6 +43,7 @@ pub struct Enforcer {
     programs: Vec<Program>,
     /// What the kernel has been told.
     internal_disks: HashSet<u64>,
+    allowed_networks: HashSet<Subnet>,
 }
 
 /// One entry of `allowed_programs`.
@@ -88,6 +91,7 @@ impl Enforcer {
             events,
             programs: Vec::new(),
             internal_disks: HashSet::new(),
+            allowed_networks: HashSet::new(),
         })
     }
 
@@ -114,6 +118,8 @@ impl Enforcer {
             ("file_permission", progs.coloa_file_permission.attach()),
             ("ptrace", progs.coloa_ptrace.attach()),
             ("mmap", progs.coloa_mmap.attach()),
+            ("connect", progs.coloa_connect.attach()),
+            ("sendmsg", progs.coloa_sendmsg.attach()),
             ("file_open", progs.coloa_file_open.attach()),
         ] {
             let link: Result<Link, _> = link;
@@ -137,7 +143,7 @@ impl Enforcer {
 
     pub fn set_policy(&mut self, config: &Config) -> Result<()> {
         // The order and values must match `struct policy` in the eBPF code.
-        let (policy, usb) = (&config.policy, &config.usb);
+        let (policy, usb, network) = (&config.policy, &config.usb, &config.network);
         let actions = [
             policy.public,
             policy.internal,
@@ -147,6 +153,10 @@ impl Enforcer {
             usb.internal,
             usb.confidential,
             usb.secret,
+            Action::Allow,
+            network.internal,
+            network.confidential,
+            network.secret,
         ];
         let mut value = vec![u8::from(config.mode == Mode::Enforce)];
         value.extend(actions.map(|action| match action {
@@ -168,6 +178,7 @@ impl Enforcer {
             self.disallow(&file);
         }
         self.refresh_programs();
+        self.set_networks(network.allowed.iter().copied().collect())?;
         self.skel
             .maps
             .policy
@@ -211,6 +222,24 @@ impl Enforcer {
             }
         }
         self.programs = programs;
+    }
+
+    fn set_networks(&mut self, networks: HashSet<Subnet>) -> Result<()> {
+        // `struct network` in the eBPF code.
+        let key = |network: &Subnet| {
+            let mut key = u32::from(network.prefix).to_ne_bytes().to_vec();
+            key.extend(network.address.octets());
+            key
+        };
+        let map = &self.skel.maps.allowed_networks;
+        for network in networks.difference(&self.allowed_networks) {
+            map.update(&key(network), &[1], MapFlags::ANY)?;
+        }
+        for network in self.allowed_networks.difference(&networks) {
+            map.delete(&key(network))?;
+        }
+        self.allowed_networks = networks;
+        Ok(())
     }
 
     /// Tells the kernel which disks are not on USB. Must be called often: until
@@ -270,7 +299,7 @@ impl Enforcer {
 /// Decodes `struct event` of the eBPF code.
 fn parse_event(data: &[u8]) -> Option<Event<'static>> {
     const PATH_MAX: usize = 4096;
-    let (header, strings) = data.split_at_checked(16)?;
+    let (header, strings) = data.split_at_checked(36)?;
     let text = |bytes: &[u8]| {
         let end = bytes.iter().position(|&byte| byte == 0);
         String::from_utf8_lossy(&bytes[..end.unwrap_or(bytes.len())]).into_owned()
@@ -301,7 +330,32 @@ fn parse_event(data: &[u8]) -> Option<Event<'static>> {
             Event::Ptrace(access)
         }
         2 => Event::LoadCode(access),
-        _ => Event::UsbWrite(access),
+        3 => Event::UsbWrite(access),
+        4 => Event::NetworkWrite(access),
+        _ => Event::Network(Connection {
+            to: destination(&header[16..])?,
+            action: access.action,
+            level: access.level,
+            uid: access.uid,
+            pid: access.pid,
+            exe: access.exe,
+        }),
+    })
+}
+
+/// Describes `struct destination` of the eBPF code.
+fn destination(data: &[u8]) -> Option<String> {
+    let address: [u8; 16] = data[..16].try_into().ok()?;
+    let address = Ipv6Addr::from(address);
+    let port = u16::from_be_bytes(data[16..18].try_into().ok()?);
+    let family = u16::from_ne_bytes(data[18..20].try_into().ok()?);
+    Some(match i32::from(family) {
+        libc::AF_INET | libc::AF_INET6 if address.is_unspecified() => "unknown address".into(),
+        libc::AF_INET | libc::AF_INET6 => {
+            let address = IpAddr::V6(address).to_canonical();
+            SocketAddr::new(address, port).to_string()
+        }
+        family => format!("socket of address family {family}"),
     })
 }
 
@@ -357,12 +411,12 @@ mod tests {
 
     #[test]
     fn events_are_decoded() {
-        let mut data = vec![0; 16 + 2 * 4096];
+        let mut data = vec![0; 36 + 2 * 4096];
         data[0..4].copy_from_slice(&42u32.to_ne_bytes());
         data[4..8].copy_from_slice(&1000u32.to_ne_bytes());
         data[12..15].copy_from_slice(&[0, 3, 2]);
-        data[16..20].copy_from_slice(b"/a\0x");
-        data[16 + 4096..][..4].copy_from_slice(b"/cat");
+        data[36..40].copy_from_slice(b"/a\0x");
+        data[36 + 4096..][..4].copy_from_slice(b"/cat");
         let Some(Event::Open(access)) = parse_event(&data) else {
             panic!();
         };
@@ -380,6 +434,22 @@ mod tests {
         assert_eq!(access.path, program_of(this));
         assert_ne!(access.path, "");
         assert!(parse_event(&[]).is_none());
+    }
+
+    #[test]
+    fn destinations_are_described() {
+        let describe = |address: &str, family: i32| {
+            let mut data = address.parse::<Ipv6Addr>().unwrap().octets().to_vec();
+            data.extend(443u16.to_be_bytes());
+            data.extend((family as u16).to_ne_bytes());
+            destination(&data).unwrap()
+        };
+        let (v4, v6) = (libc::AF_INET, libc::AF_INET6);
+        assert_eq!(describe("::ffff:203.0.113.5", v4), "203.0.113.5:443");
+        assert_eq!(describe("::ffff:203.0.113.5", v6), "203.0.113.5:443");
+        assert_eq!(describe("2001:db8::1", v6), "[2001:db8::1]:443");
+        assert_eq!(describe("::", v6), "unknown address");
+        assert_eq!(describe("::", 40), "socket of address family 40");
     }
 
     #[test]

@@ -28,6 +28,19 @@ internal = "audit"
 confidential = "block"
 secret = "block"
 
+# What happens when a program that has read a file of each level sends data to
+# another computer, also by writing to a network drive. To keep personal data
+# from leaving as well, set confidential to "block". Browsers and chat programs
+# that have opened such a file then cannot send anything until they are restarted.
+[network]
+internal = "allow"
+confidential = "audit"
+secret = "block"
+
+# Networks that may receive everything, such as ["10.0.0.0/8", "192.0.2.7"]. This
+# computer itself always may. Does not apply to network drives.
+allowed = []
+
 # Rules of your own. This one marks files with at least 5 employee numbers.
 # [[rule]]
 # name = "employee-id"

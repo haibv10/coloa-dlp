@@ -57,6 +57,8 @@ start() {
 	soon "$1" test -f /run/coloa/status.json
 	[ -f /run/coloa/status.json ] || finish
 }
+# Usage: configure MODE [ACTION], where ACTION is what happens when confidential
+# data goes to the network.
 configure() {
 	cat >/etc/coloa/coloa.toml <<-EOF
 		mode = "$1"
@@ -64,7 +66,10 @@ configure() {
 		paths = ["/mnt/home"]
 		exclude = ["**/skip/**"]
 		[policy]
-		allowed_programs = ["/bin/reader"]
+		allowed_programs = ["/bin/reader", "/bin/peer"]
+		[network]
+		confidential = "${2:-audit}"
+		allowed = ["10.9.0.0/16"]
 	EOF
 }
 reload() { kill -HUP $daemon; soon "$1" grep -q "$2" /tmp/daemon.log; }
@@ -213,7 +218,7 @@ leaks() {
 	n=$1; target=$2; shift 2
 	user sh -c "$*" >/tmp/out 2>&1
 	sync
-	if [ -e $target ] && grep -q 4111 $target; then echo "leaked to $target" >>/tmp/out; result 1 "$n"
+	if [ -e $target ] && grep -qE "4111|MIIEvQ" $target; then echo "leaked to $target" >>/tmp/out; result 1 "$n"
 	else result 0 "$n"; fi
 }
 ok     "control: public file can be copied"            user cp $H/open /usb/open
@@ -252,6 +257,75 @@ coloa label $H/marker internal
 ok     "internal file can be copied"                   user cp $H/marker /usb/marker
 soon   "...and is logged"                              logged '"path":"/usb/marker"' '"event":"usb_write","action":"audit","level":"internal"'
 
+echo "--- network"
+ip link set lo up
+OUT=203.0.113.1 # Documentation addresses stand for the outside world.
+OUT6=2001:db8::1
+IN=10.9.9.9     # Is in the allowed network.
+ip addr add $OUT/32 dev lo
+ip addr add $IN/32 dev lo
+ip addr add $OUT6/128 dev lo nodad 2>/dev/null || ip addr add $OUT6/128 dev lo
+echo 3 >/proc/sys/net/ipv4/tcp_fastopen
+sleep 1
+for address in $OUT $OUT6 $IN 127.0.0.1 ::1; do
+	user peer receive $address /shm/got-$address &
+done
+sleep 0.5
+got() { cat /shm/got-$1; grep -q "$2" /shm/got-$1; }
+modes="tcp tcp-early tcp-decoy tcp-fastopen sendfile splice udp udp-early udp-redirect"
+for mode in $modes udp-unspec; do
+	echo "public $mode" >$H/public-$mode
+	user peer $mode $OUT $H/public-$mode
+	soon   "control: $mode sends a public file"    got $OUT "public $mode"
+	denied "secret file: $mode"                    user peer $mode $OUT $H/after
+done
+soon   "...is logged"                                  logged '"to":"203.0.113.1:7000"' '"event":"network","action":"block","level":"secret".*"exe":"/bin/peer"'
+for mode in tcp tcp-early tcp-fastopen sendfile udp udp-early udp-redirect; do
+	echo "public $mode" >$H/public6-$mode
+	user peer $mode $OUT6 $H/public6-$mode
+	soon   "control: IPv6: $mode sends a public file" got $OUT6 "public $mode"
+	denied "secret file: IPv6: $mode"              user peer $mode $OUT6 $H/after
+	denied "secret file: IPv4 in IPv6: $mode"      user peer $mode ::ffff:$OUT $H/after
+done
+denied "secret file: another kind of socket"           user peer vsock $OUT $H/after
+leaks  "secret file: pipe into another program"  /shm/got-$OUT  "reader $H/after | nc $OUT 7000"
+user peer serve $OUT $H/after >/tmp/serve 2>&1 &
+sleep 0.3
+user peer fetch $OUT /shm/fetched
+ok     "secret file: answer to a client"               sh -c "grep 'not permitted' /tmp/serve && ! grep -q MIIEvQ /shm/fetched"
+ok     "no secret has arrived outside"                 sh -c "! grep -lE MIIEvQ /shm/got-$OUT /shm/got-$OUT6"
+for address in $IN 127.0.0.1 ::1 ::ffff:$IN ::ffff:127.0.0.1; do
+	ok     "secret file may go to $address"        user peer tcp-early $address $H/after
+	ok     "...also by UDP"                        user peer udp $address $H/after
+done
+soon   "...and arrives"                                got $IN MIIEvQ
+ok     "option A: confidential file may leave"         user peer tcp $OUT6 $H/card
+soon   "...and arrives"                                got $OUT6 4111
+soon   "...and is logged"                              logged '"to":"\[2001:db8::1\]:7000"' '"event":"network","action":"audit","level":"confidential"'
+ok     "...once per connection"                        sh -c "[ \$(grep '\"action\":\"audit\"' $LOG | grep -c '2001:db8') = 1 ]"
+
+mkdir -p /share /fuse
+mount -t 9p -o trans=virtio,access=any share /share
+cp /ntfs.img /shm/ntfs.img
+ntfs-3g -o uid=1000 /shm/ntfs.img /fuse
+ok     "control: public file to a network drive"       user cp $H/open /share/open
+ok     "control: public file to a FUSE filesystem"     user cp $H/open /fuse/open
+denied "secret file: network drive"                    user sh -c "reader $H/after | /dist/cat >/share/secret"
+denied "secret file: FUSE filesystem"                  user sh -c "reader $H/after | /dist/cat >/fuse/secret"
+ok     "...nothing has arrived"                        sh -c "! grep -rl MIIEvQ /share /fuse"
+soon   "...and it is logged"                           logged '"path":"/share/secret"' '"event":"network_write","action":"block","level":"secret"'
+ok     "option A: confidential file to a network drive" user cp $H/card /share/card
+
+configure enforce block
+kill -HUP $daemon
+soon   "option B: reload"                              sh -c "[ \$(grep -c 'reloaded, now in Enforce mode' /tmp/daemon.log) = 1 ]"
+denied "option B: confidential file may not leave"     user peer tcp $OUT $H/card
+denied "...also not over an older connection"          user peer tcp-early $OUT $H/card
+denied "...or to a network drive"                      user cp $H/card /share/card2
+ok     "...but to the allowed network"                 user peer tcp $IN $H/card
+ok     "...and nothing has arrived outside"            sh -c "! grep -q 4111 /shm/got-$OUT"
+ok     "other programs still have network access"      user peer tcp $OUT $H/open
+
 echo "--- configuration and restarts"
 ok     "a second daemon does not start"                sh -c 'coload 2>&1 | grep -q "already running"'
 configure audit
@@ -265,6 +339,7 @@ echo 'mode = ' >/etc/coloa/coloa.toml
 reload "invalid configuration is refused" "keeping the old configuration"
 ok     "...and the daemon goes on"                     kill -0 $daemon
 configure enforce
+: >/tmp/daemon.log
 reload "reload to enforce mode" "reloaded, now in Enforce mode"
 denied "enforce mode: secret file is blocked"          user cat $H/renamed
 ok     "the allowed program still works"               user reader $H/renamed
@@ -275,7 +350,7 @@ denied "killed daemon: secret file is still blocked"   user cat $H/renamed
 start  "it starts again"
 denied "...secret file is still blocked"               user cat $H/renamed
 ok     "...the allowed program works"                  user reader $H/renamed
-ok     "...the old programs are gone"                  sh -c '[ ! "$(ls /sys/fs/bpf/coloa | grep -c new)" -gt 0 ] && [ "$(ls /sys/fs/bpf/coloa | wc -l)" = 13 ]'
+ok     "...the old programs are gone"                  sh -c '[ ! "$(ls /sys/fs/bpf/coloa | grep -c new)" -gt 0 ] && [ "$(ls /sys/fs/bpf/coloa | wc -l)" = 15 ]'
 ok     "coloa events shows recent events"              sh -c "coloa events --since 1h | grep -q would_block"
 kill $daemon
 ok     "SIGTERM stops the daemon"                      wait $daemon

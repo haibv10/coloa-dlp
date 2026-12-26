@@ -32,6 +32,9 @@ cp: cannot open '/home/alice/Documents/deploy.pem' for reading: Operation not pe
 - **Keeps data off USB disks.** A program that has read a sensitive file cannot
   write to a USB disk, not even through a pipe, a temporary file in `/tmp` or
   another process that it starts.
+- **Keeps data off the network.** The same goes for sending: by default, a program
+  that has read a `secret` file cannot send anything to another computer or write
+  to a network drive. You can list networks that are allowed.
 - **Logs** every blocked attempt as one line of JSON, without the sensitive data.
 
 It starts in audit mode, which only logs. You switch to blocking when the log
@@ -39,10 +42,11 @@ looks right.
 
 ## What it does not do
 
-It does not control the network or the clipboard yet, and it does not read PDF
-files or images. It protects against ordinary users and the programs
-they run, not against root. [The specification](docs/spec.md) (in Vietnamese)
-lists all known limits in section 10. Read them before you rely on Coloa.
+It does not control the clipboard yet, and it does not read PDF files or images.
+By default, `confidential` files may still be sent to the network, which is only
+logged. Coloa protects against ordinary users and the programs they run, not
+against root. [The specification](docs/spec.md) (in Vietnamese) lists all known
+limits in section 10. Read them before you rely on Coloa.
 
 ## Requirements
 
@@ -81,7 +85,8 @@ in the `lsm=` kernel parameter and restart.
 To start blocking:
 
 1. Look for programs that need access: `sudo coloa events | grep would_block`.
-2. Add them to `allowed_programs` (for reading) or change `[usb]` in `/etc/coloa/coloa.toml`.
+2. Add them to `allowed_programs` (for reading) or change `[usb]` and
+   `[network]` in `/etc/coloa/coloa.toml`.
 3. Set `mode = "enforce"` in the same file.
 4. Run `sudo systemctl reload coload`.
 
