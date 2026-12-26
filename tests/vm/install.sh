@@ -58,6 +58,10 @@ if [ ! -e /installed ]; then
 	sed -i 's/^mode = .*/mode = "enforce"/' /etc/coloa/coloa.toml
 	check "the service reloads" systemctl reload coload
 	check "enforce mode: file is blocked" blocked $key
+	echo "4111 1111 1111 1111" >/home/alice/card
+	check "card number is labelled" sh -c "coloa show /home/alice/card | grep -q confidential"
+	check "the internal disk does not count as USB" \
+		runuser -u alice -- sh -c "cat /home/alice/card >/home/alice/copy"
 	check "status works for users" sh -c "runuser -u alice coloa status | grep -q 'Mode: *enforce'"
 	systemctl kill -s KILL coload
 	check "killed service: file is still blocked" blocked $key
@@ -119,7 +123,11 @@ timeout 240 qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G \
 	-nic user,model=virtio-net-pci,restrict=on \
 	-drive "file=$build/disk.qcow2,if=virtio" \
 	-drive "file=$build/seed.img,format=raw,if=virtio" </dev/null >"$build/log" || true
-grep -aE '^(---|PASS|FAIL|RESULT|→|[A-Z][a-z]{2} [0-9 ]{2} .*coload)' "$build/log" || tail -n 40 "$build/log"
+grep -aE '^(---|PASS|FAIL|RESULT|→|[A-Z][a-z]{2} [0-9 ]{2} .*coload)' "$build/log" || true
 
-grep -aq 'RESULT-1: [0-9]* passed, 0 failed' "$build/log" &&
-	grep -aq 'RESULT-2: [0-9]* passed, 0 failed' "$build/log"
+if ! grep -aq 'RESULT-1: [0-9]* passed, 0 failed' "$build/log" ||
+	! grep -aq 'RESULT-2: [0-9]* passed, 0 failed' "$build/log"; then
+	echo "--- end of the console"
+	tail -n 40 "$build/log"
+	exit 1
+fi

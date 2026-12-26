@@ -10,6 +10,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::label::Level;
+use crate::subnet::Subnet;
 
 /// Labelling files in these directories could make the system unusable.
 const SYSTEM_DIRS: [&str; 11] = [
@@ -24,6 +25,10 @@ pub struct Config {
     pub scan: Scan,
     #[serde(default)]
     pub policy: Policy,
+    #[serde(default)]
+    pub usb: Usb,
+    #[serde(default)]
+    pub network: Network,
     #[serde(default, rename = "rule")]
     pub rules: Vec<Rule>,
 }
@@ -70,13 +75,56 @@ impl Default for Policy {
     }
 }
 
+/// What happens when a program that has read a file of each level writes to a
+/// USB disk. Public files do not matter here.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Usb {
+    pub internal: Action,
+    pub confidential: Action,
+    pub secret: Action,
+}
+
+impl Default for Usb {
+    fn default() -> Self {
+        Self {
+            internal: Action::Audit,
+            confidential: Action::Block,
+            secret: Action::Block,
+        }
+    }
+}
+
+/// What happens when a program that has read a file of each level sends data to
+/// another computer.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Network {
+    pub internal: Action,
+    pub confidential: Action,
+    pub secret: Action,
+    /// Networks that may receive everything.
+    pub allowed: Vec<Subnet>,
+}
+
+impl Default for Network {
+    fn default() -> Self {
+        Self {
+            internal: Action::Allow,
+            confidential: Action::Audit,
+            secret: Action::Block,
+            allowed: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Action {
     Allow,
     /// Allow and log.
     Audit,
-    /// Deny and log, except for the allowed programs.
+    /// Deny and log.
     Block,
 }
 
@@ -177,6 +225,10 @@ mod tests {
         assert_eq!(config.scan.paths, [Path::new("/home")]);
         assert_eq!(config.policy.secret, Action::Block);
         assert_eq!(config.policy.allowed_programs.len(), 1);
+        assert_eq!(config.usb, Usb::default());
+        assert_eq!(config.network.confidential, Action::Audit);
+        assert_eq!(config.network.secret, Action::Block);
+        assert_eq!(config.network.allowed, ["10.0.0.0/8".parse().unwrap()]);
         assert_eq!(config.rules[0].name, "employee-id");
         assert_eq!(config.rules[0].min_count.get(), 5);
         assert_eq!(config.rules[0].level, Level::Internal);
@@ -187,6 +239,7 @@ mod tests {
         let config = Config::parse(
             "scan.paths = ['/home']\n\
              [policy]\ninternal = 'audit'\n\
+             [usb]\ninternal = 'block'\n\
              [[rule]]\nname = 'a'\nregex = 'a'\nlevel = 'secret'",
         )
         .unwrap();
@@ -199,6 +252,14 @@ mod tests {
                 ..Policy::default()
             }
         );
+        assert_eq!(
+            config.usb,
+            Usb {
+                internal: Action::Block,
+                ..Usb::default()
+            }
+        );
+        assert_eq!(config.network, Network::default());
         assert_eq!(config.rules[0].min_count.get(), 1);
     }
 
@@ -223,6 +284,11 @@ mod tests {
                 "secrets",
             ),
             ("scan.paths = ['/home']\npolicy.secret = 'deny'", "deny"),
+            ("scan.paths = ['/home']\nusb.public = 'block'", "public"),
+            (
+                "scan.paths = ['/home']\nnetwork.allowed = ['10.0.0.1/8']",
+                "10.0.0.1/8",
+            ),
             (
                 "scan.paths = ['/home']\npolicy.allowed_programs = ['cat']",
                 "allowed_programs",

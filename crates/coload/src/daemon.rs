@@ -66,7 +66,8 @@ impl Daemon {
         let mut watcher = Watcher::new()?;
         let scope = Rc::new(Scope::new(&config.scan, |dir| watcher.watch(dir))?);
         let mut enforcer = Enforcer::load()?;
-        enforcer.set_policy(config.mode, &config.policy)?;
+        enforcer.set_policy(&config)?;
+        enforcer.refresh_disks()?;
         enforcer.attach()?;
         let mut daemon = Self {
             config_path,
@@ -142,6 +143,7 @@ impl Daemon {
             }
             if tick <= now {
                 self.enforcer.refresh_programs();
+                self.enforcer.refresh_disks()?;
                 self.write_status()?;
                 tick = now + TICK;
             }
@@ -329,7 +331,7 @@ impl Daemon {
             // Everything that can fail comes before the first change.
             let scope = Scope::new(&config.scan, |dir| self.watcher.watch(dir))?;
             let worker = Worker::start(&config.rules)?;
-            self.enforcer.set_policy(config.mode, &config.policy)?;
+            self.enforcer.set_policy(&config)?;
             self.scope = Rc::new(scope);
             self.worker = worker;
             self.rules_id = rules_id(&config.rules);

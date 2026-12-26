@@ -4,6 +4,7 @@ pub mod config;
 pub mod file;
 pub mod label;
 pub mod status;
+pub mod subnet;
 pub mod walk;
 
 pub const CONFIG_PATH: &str = "/etc/coloa/coloa.toml";
