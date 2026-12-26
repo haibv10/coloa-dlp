@@ -211,7 +211,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "coloa"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "coloa-common"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "globset",
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "coloa-scan"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "coloa-common",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "coload"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
